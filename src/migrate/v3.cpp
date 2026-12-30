@@ -1638,7 +1638,7 @@ static bool migrateUserSettings(const std::filesystem::path &srcPath, const std:
     newRecord.Login = oldRecord.Login;
     newRecord.Coin = oldRecord.Coin;
     newRecord.Payout.Address = oldRecord.Address;
-    newRecord.Payout.Mode = EPayoutMode::Disabled;
+    newRecord.Payout.Mode = oldRecord.AutoPayout ? EPayoutMode::Instant : EPayoutMode::Disabled;
     newRecord.Payout.InstantPayoutThreshold = safeFromRational(oldRecord.MinimalPayout);
 
     auto coinIt = coinMap.find(oldRecord.Coin);
@@ -1649,9 +1649,15 @@ static bool migrateUserSettings(const std::filesystem::path &srcPath, const std:
 
     const CCoinInfo &coinInfo = coinIt->second;
 
-    CLOG_F(INFO, "  {}/{} address={} instantPayoutThreshold={} mode=disabled",
+    // The new pool never pays less than the coin minimum, so lift lower thresholds to it
+    if (newRecord.Payout.InstantPayoutThreshold < coinInfo.DefaultInstantMinimalPayout)
+      newRecord.Payout.InstantPayoutThreshold = coinInfo.DefaultInstantMinimalPayout;
+
+    CLOG_F(INFO, "  {}/{} address={} instantPayoutThreshold={} (was {}) mode={}",
           oldRecord.Login, oldRecord.Coin, oldRecord.Address,
-          FormatMoney(newRecord.Payout.InstantPayoutThreshold, coinInfo.FractionalPartSize));
+          FormatMoney(newRecord.Payout.InstantPayoutThreshold, coinInfo.FractionalPartSize),
+          FormatMoney(safeFromRational(oldRecord.MinimalPayout), coinInfo.FractionalPartSize),
+          oldRecord.AutoPayout ? "instant" : "disabled");
 
     xmstream keyStream;
     newRecord.serializeKey(keyStream);

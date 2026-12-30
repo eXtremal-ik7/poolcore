@@ -1186,7 +1186,7 @@ public:
       info.PPSIncludeTransactionFees = false;
       info.WorkType = EWorkBitcoin;
       info.WorkSummaryFlushInterval = std::chrono::seconds(3);
-      info.DefaultInstantMinimalPayout = payout("50");
+      info.DefaultInstantMinimalPayout = payout("10");
       info.DefaultRegularMinimalPayout = payout("2.5");
     } else if (strcmp(coinName, "XPM.testnet") == 0) {
       info.Name = "XPM.testnet";
