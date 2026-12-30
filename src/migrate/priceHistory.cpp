@@ -14,10 +14,12 @@
 #include <rocksdb/db.h>
 #include <rocksdb/write_batch.h>
 
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -33,37 +35,8 @@
 extern CPluginContext gPluginContext;
 
 static constexpr const char *CoinGeckoHost = "pro-api.coingecko.com";
-static constexpr const char *CryptoCompareHost = "min-api.cryptocompare.com";
-
-// CoinGecko ID → CryptoCompare ticker (fallback source)
-static const std::unordered_map<std::string, std::string> CoinGeckoToCryptoCompare = {
-  {"bitcoin",           "BTC"},
-  {"litecoin",          "LTC"},
-  {"ethereum-classic",  "ETC"},
-  {"zcash",             "ZEC"},
-  {"dash",              "DASH"},
-  {"digibyte",          "DGB"},
-  {"dogecoin",          "DOGE"},
-  {"ecash",             "XEC"},
-  {"primecoin",         "XPM"},
-  {"komodo",            "KMD"},
-  {"zencash",           "ZEN"},
-  {"pirate-chain",      "ARRR"},
-  {"bitcoin-cash",      "BCH"},
-  {"bitcoin-cash-sv",   "BSV"},
-  {"bellscoin",         "BEL"},
-  {"litecoin-cash",     "LCC"},
-  {"freecash",          "FCH"},
-  {"fractal-bitcoin",   "FB"},
-  {"pepecoin",          "PEPECOIN"},
-  {"dingocoin",         "DINGO"},
-  {"datacoin",          "DTC"},
-  {"hootchain",         "HOOT"},
-  {"junkcoin",          "JKC"},
-  {"luckycoin",         "LKY"},
-  {"osmium",            "OS76"},
-  {"pepecoin-network",  "PEP"},
-};
+// Free source of daily prices, uses CoinGecko coin identifiers
+static constexpr const char *DefiLlamaHost = "coins.llama.fi";
 
 static constexpr uint64_t ConnectTimeoutUs = 15 * 1000000;
 static constexpr uint64_t RequestTimeoutUs = 30 * 1000000;
@@ -71,18 +44,30 @@ static constexpr uint64_t RateLimitSleepUs = 65 * 1000000;
 static constexpr uint64_t InterRequestSleepUs = 500000;
 static constexpr uint64_t ErrorRetrySleepUs = 30 * 1000000;
 static constexpr unsigned MaxRetries = 3;
-static constexpr int64_t ChunkDurationSeconds = 90 * 24 * 3600;
+static constexpr unsigned MaxRateLimits = 10;
+static constexpr int64_t SecondsPerDay = 24 * 3600;
+// Up to 90 days per request CoinGecko returns hourly prices
+static constexpr int64_t HourlyChunkDuration = 90 * SecondsPerDay;
+static constexpr int64_t DailyChunkDuration = 365 * SecondsPerDay;
+// Hourly prices are requested for the last 2 years, daily prices for everything older.
+// CoinGecko Basic plan has no access beyond the same 2 years, older prices are taken from DefiLlama.
+static constexpr int64_t HourlyHistoryDuration = 729 * SecondsPerDay;
+// CoinGecko error code: requested time range is not available on the current plan
+static constexpr int HistoryRangeErrorCode = 10012;
+// Payouts older than the first known price by more than this value stay without exchange rate
+static constexpr int64_t MaxDistanceToFirstPrice = 2 * SecondsPerDay;
 
 struct CPriceHistoryContext {
   asyncBase *Base;
-  HostAddress Address;
-  HostAddress CryptoCompareAddress;
+  HostAddress CoinGeckoAddress;
+  HostAddress DefiLlamaAddress;
   aioUserEvent *SleepEvent;
   rocksdb::DB *Db;
   std::vector<std::string> CoinIds;
   std::unordered_map<std::string, int64_t> CoinStartTimestamp; // coinGeckoId → earliest payout
   std::string ApiKey;
-  int64_t CoinGeckoEarliestTimestamp = 0; // 0 = no limit (Analyst+)
+  bool FullHistoryAvailable = false; // CoinGecko Analyst plan and above
+  bool Success = false;
 };
 
 static int64_t partitionToTimestamp(const std::string &partName)
@@ -176,6 +161,16 @@ static std::vector<std::string> discoverCoins(const std::filesystem::path &sourc
     }
   }
 
+  // Exchange rates are stored as coin/BTC and BTC/USD, so bitcoin prices are required for any coin
+  if (!result.empty()) {
+    int64_t earliest = std::numeric_limits<int64_t>::max();
+    for (const auto &[coinId, timestamp] : startTimestamps)
+      earliest = std::min(earliest, timestamp);
+    startTimestamps["bitcoin"] = earliest;
+    if (seen.insert("bitcoin").second)
+      result.push_back("bitcoin");
+  }
+
   return result;
 }
 
@@ -192,6 +187,24 @@ static std::string makeKey(const std::string &coinId, uint64_t timestamp)
   }
   key.append(reinterpret_cast<const char *>(buf), 8);
   return key;
+}
+
+static int64_t getFirstStoredTimestamp(rocksdb::DB *db, const std::string &coinId)
+{
+  std::string prefix = coinId;
+  prefix.push_back('\0');
+
+  std::unique_ptr<rocksdb::Iterator> it(db->NewIterator(rocksdb::ReadOptions()));
+  it->Seek(prefix);
+  if (!it->Valid() || !it->key().starts_with(prefix) || it->key().size() != prefix.size() + 8)
+    return 0;
+
+  const uint8_t *ts = reinterpret_cast<const uint8_t *>(it->key().data() + prefix.size());
+  uint64_t timestamp = 0;
+  for (int i = 0; i < 8; i++)
+    timestamp = (timestamp << 8) | ts[i];
+
+  return static_cast<int64_t>(timestamp);
 }
 
 static int64_t getLastStoredTimestamp(rocksdb::DB *db, const std::string &coinId)
@@ -242,34 +255,82 @@ static void buildGetQuery(const char *host, const std::string &path, xmstream &o
   out.write("\r\n");
 }
 
+enum class EPriceSource {
+  CoinGeckoHourly,
+  CoinGeckoDaily,
+  DefiLlamaDaily
+};
+
+static const char *priceSourceName(EPriceSource source)
+{
+  switch (source) {
+    case EPriceSource::CoinGeckoHourly: return "CoinGecko, hourly";
+    case EPriceSource::CoinGeckoDaily: return "CoinGecko, daily";
+    case EPriceSource::DefiLlamaDaily: return "DefiLlama, daily";
+  }
+
+  return "unknown";
+}
+
 enum class ERequestResult {
   Success,
   RateLimited,
+  HistoryLimited,
+  NotFound,
+  AccessDenied,
   Error
 };
 
-static ERequestResult fetchChunk(
-  CPriceHistoryContext *ctx,
-  const std::string &coinId,
-  int64_t fromTimestamp,
-  int64_t toTimestamp,
-  std::vector<std::pair<int64_t, double>> &prices)
+// Error response formats: {"status":{"error_code":...}} and {"error":{"status":{"error_code":...}}}
+static int getErrorCode(const rapidjson::Document &document)
 {
-  std::string path = std::format(
-    "/api/v3/coins/{}/market_chart/range?vs_currency=usd&precision=full&from={}&to={}&x_cg_pro_api_key={}",
-    coinId, fromTimestamp, toTimestamp, ctx->ApiKey);
+  if (!document.IsObject())
+    return 0;
 
+  const rapidjson::Value *object = &document;
+  auto errorIt = document.FindMember("error");
+  if (errorIt != document.MemberEnd() && errorIt->value.IsObject())
+    object = &errorIt->value;
+
+  auto statusIt = object->FindMember("status");
+  if (statusIt == object->MemberEnd() || !statusIt->value.IsObject())
+    return 0;
+  auto codeIt = statusIt->value.FindMember("error_code");
+  return codeIt != statusIt->value.MemberEnd() && codeIt->value.IsInt() ? codeIt->value.GetInt() : 0;
+}
+
+static HTTPClient *createHttpsClient(asyncBase *base, const HostAddress &address)
+{
+  // asyncio requires the caller to provide the transport socket
+  socketTy sock = socketCreate(address.family, SOCK_STREAM, IPPROTO_TCP, 1);
+  if (sock < 0)
+    return nullptr;
+  SSLSocket *sslSocket = sslSocketNew(base, newSocketIo(base, sock), nullptr);
+  return httpsClientNew(base, sslSocket);
+}
+
+static ERequestResult requestJson(
+  CPriceHistoryContext *ctx,
+  const char *host,
+  const HostAddress &address,
+  const std::string &path,
+  const std::string &coinId,
+  rapidjson::Document &document)
+{
   xmstream query;
-  buildGetQuery(CoinGeckoHost, path, query);
+  buildGetQuery(host, path, query);
 
-  SSLSocket *sslSocket = sslSocketNew(ctx->Base, nullptr, nullptr);
-  HTTPClient *client = httpsClientNew(ctx->Base, sslSocket);
+  HTTPClient *client = createHttpsClient(ctx->Base, address);
+  if (!client) {
+    CLOG_F(ERROR, "  {}: can't create socket", coinId);
+    return ERequestResult::Error;
+  }
   HTTPParseDefaultContext parseCtx;
   httpParseDefaultInit(&parseCtx, client);
 
-  int connectResult = ioHttpConnect(client, &ctx->Address, CoinGeckoHost, ConnectTimeoutUs);
+  int connectResult = ioHttpConnect(client, &address, host, ConnectTimeoutUs);
   if (connectResult != 0) {
-    CLOG_F(ERROR, "  {}: connect failed", coinId);
+    CLOG_F(ERROR, "  {}: can't connect to {}", coinId, host);
     httpClientDelete(client);
     return ERequestResult::Error;
   }
@@ -283,31 +344,55 @@ static ERequestResult fetchChunk(
     &parseCtx);
 
   unsigned httpCode = parseCtx.resultCode;
+  httpClientDelete(client);
 
   if (requestStatus != aosSuccess) {
-    CLOG_F(ERROR, "  {}: request failed, status={}", coinId, static_cast<unsigned>(requestStatus));
-    httpClientDelete(client);
+    CLOG_F(ERROR, "  {}: request to {} failed, status={}", coinId, host, static_cast<unsigned>(requestStatus));
     return ERequestResult::Error;
   }
 
-  httpClientDelete(client);
-
   if (httpCode == 429) {
-    CLOG_F(WARNING, "  {}: rate limited (429)", coinId);
+    CLOG_F(WARNING, "  {}: rate limited by {} (429)", coinId, host);
     return ERequestResult::RateLimited;
   }
 
+  if (httpCode == 404)
+    return ERequestResult::NotFound;
+
+  document.Parse(parseCtx.body.data, parseCtx.body.size);
+
   if (httpCode != 200) {
-    CLOG_F(ERROR, "  {}: HTTP {}", coinId, httpCode);
+    int errorCode = document.HasParseError() ? 0 : getErrorCode(document);
+    if (errorCode == HistoryRangeErrorCode)
+      return ERequestResult::HistoryLimited;
+    CLOG_F(ERROR, "  {}: {} returned HTTP {}, error code {}", coinId, host, httpCode, errorCode);
+    return httpCode == 401 || httpCode == 403 ? ERequestResult::AccessDenied : ERequestResult::Error;
+  }
+
+  if (document.HasParseError() || !document.IsObject()) {
+    CLOG_F(ERROR, "  {}: {} returned invalid JSON", coinId, host);
     return ERequestResult::Error;
   }
 
+  return ERequestResult::Success;
+}
+
+static ERequestResult fetchCoinGecko(
+  CPriceHistoryContext *ctx,
+  const std::string &coinId,
+  int64_t fromTimestamp,
+  int64_t toTimestamp,
+  bool daily,
+  std::vector<std::pair<int64_t, double>> &prices)
+{
+  std::string path = std::format(
+    "/api/v3/coins/{}/market_chart/range?vs_currency=usd&precision=full&from={}&to={}{}&x_cg_pro_api_key={}",
+    coinId, fromTimestamp, toTimestamp, daily ? "&interval=daily" : "", ctx->ApiKey);
+
   rapidjson::Document document;
-  document.Parse(parseCtx.body.data, parseCtx.body.size);
-  if (document.HasParseError() || !document.IsObject()) {
-    CLOG_F(ERROR, "  {}: JSON parse error", coinId);
-    return ERequestResult::Error;
-  }
+  ERequestResult result = requestJson(ctx, CoinGeckoHost, ctx->CoinGeckoAddress, path, coinId, document);
+  if (result != ERequestResult::Success)
+    return result;
 
   if (!document.HasMember("prices") || !document["prices"].IsArray()) {
     CLOG_F(ERROR, "  {}: missing 'prices' array", coinId);
@@ -315,166 +400,113 @@ static ERequestResult fetchChunk(
   }
 
   const auto &pricesArray = document["prices"].GetArray();
-  prices.clear();
   prices.reserve(pricesArray.Size());
-
-  for (rapidjson::SizeType i = 0; i < pricesArray.Size(); i++) {
-    if (!pricesArray[i].IsArray() || pricesArray[i].Size() != 2)
+  for (const auto &entry : pricesArray) {
+    if (!entry.IsArray() || entry.Size() != 2 || !entry[0].IsNumber() || !entry[1].IsNumber())
       continue;
-    if (!pricesArray[i][0].IsNumber() || !pricesArray[i][1].IsNumber())
-      continue;
-    int64_t timestampSec = pricesArray[i][0].GetInt64() / 1000;
-    double price = pricesArray[i][1].GetDouble();
-    prices.emplace_back(timestampSec, price);
+    prices.emplace_back(static_cast<int64_t>(entry[0].GetDouble() / 1000), entry[1].GetDouble());
   }
 
   return ERequestResult::Success;
 }
 
-static ERequestResult fetchChunkCryptoCompare(
+static ERequestResult fetchDefiLlama(
   CPriceHistoryContext *ctx,
-  const std::string &ticker,
+  const std::string &coinId,
   int64_t fromTimestamp,
   int64_t toTimestamp,
   std::vector<std::pair<int64_t, double>> &prices)
 {
-  int64_t days = (toTimestamp - fromTimestamp) / 86400 + 1;
-  std::string path = std::format("/data/v2/histoday?fsym={}&tsym=USD&toTs={}&limit={}", ticker, toTimestamp, days);
-
-  xmstream query;
-  buildGetQuery(CryptoCompareHost, path, query);
-
-  SSLSocket *sslSocket = sslSocketNew(ctx->Base, nullptr, nullptr);
-  HTTPClient *client = httpsClientNew(ctx->Base, sslSocket);
-  HTTPParseDefaultContext parseCtx;
-  httpParseDefaultInit(&parseCtx, client);
-
-  int connectResult = ioHttpConnect(client, &ctx->CryptoCompareAddress, CryptoCompareHost, ConnectTimeoutUs);
-  if (connectResult != 0) {
-    CLOG_F(ERROR, "  {}: CryptoCompare connect failed", ticker);
-    httpClientDelete(client);
-    return ERequestResult::Error;
-  }
-
-  AsyncOpStatus requestStatus = ioHttpRequest(
-    client,
-    query.data<const char>(),
-    query.sizeOf(),
-    RequestTimeoutUs,
-    httpParseDefault,
-    &parseCtx);
-
-  unsigned httpCode = parseCtx.resultCode;
-
-  if (requestStatus != aosSuccess) {
-    CLOG_F(ERROR, "  {}: CryptoCompare request failed, status={}", ticker, static_cast<unsigned>(requestStatus));
-    httpClientDelete(client);
-    return ERequestResult::Error;
-  }
-
-  httpClientDelete(client);
-
-  if (httpCode != 200) {
-    CLOG_F(ERROR, "  {}: CryptoCompare HTTP {}", ticker, httpCode);
-    return ERequestResult::Error;
-  }
+  std::string assetId = "coingecko:" + coinId;
+  int64_t pointsNum = (toTimestamp - fromTimestamp) / SecondsPerDay + 1;
+  std::string path = std::format("/chart/{}?start={}&span={}&period=1d", assetId, fromTimestamp, pointsNum);
 
   rapidjson::Document document;
-  document.Parse(parseCtx.body.data, parseCtx.body.size);
-  if (document.HasParseError() || !document.IsObject()) {
-    CLOG_F(ERROR, "  {}: CryptoCompare JSON parse error", ticker);
+  ERequestResult result = requestJson(ctx, DefiLlamaHost, ctx->DefiLlamaAddress, path, coinId, document);
+  if (result != ERequestResult::Success)
+    return result;
+
+  if (!document.HasMember("coins") || !document["coins"].IsObject()) {
+    CLOG_F(ERROR, "  {}: missing 'coins' object", coinId);
     return ERequestResult::Error;
   }
 
-  if (!document.HasMember("Response") || !document["Response"].IsString() ||
-      strcmp(document["Response"].GetString(), "Success") != 0) {
-    CLOG_F(ERROR, "  {}: CryptoCompare API error", ticker);
+  // Coin is absent in response if there are no prices for the requested range
+  const auto &coins = document["coins"];
+  auto coinIt = coins.FindMember(assetId.c_str());
+  if (coinIt == coins.MemberEnd())
+    return ERequestResult::Success;
+
+  if (!coinIt->value.IsObject() || !coinIt->value.HasMember("prices") || !coinIt->value["prices"].IsArray()) {
+    CLOG_F(ERROR, "  {}: missing 'prices' array", coinId);
     return ERequestResult::Error;
   }
 
-  if (!document.HasMember("Data") || !document["Data"].IsObject()) {
-    CLOG_F(ERROR, "  {}: CryptoCompare missing Data object", ticker);
-    return ERequestResult::Error;
-  }
-
-  const auto &dataObj = document["Data"];
-  if (!dataObj.HasMember("Data") || !dataObj["Data"].IsArray()) {
-    CLOG_F(ERROR, "  {}: CryptoCompare missing Data.Data array", ticker);
-    return ERequestResult::Error;
-  }
-
-  const auto &dataArray = dataObj["Data"].GetArray();
-  prices.clear();
-  prices.reserve(dataArray.Size());
-
-  for (rapidjson::SizeType i = 0; i < dataArray.Size(); i++) {
-    const auto &entry = dataArray[i];
-    if (!entry.IsObject())
+  for (const auto &entry : coinIt->value["prices"].GetArray()) {
+    if (!entry.IsObject() || !entry.HasMember("timestamp") || !entry["timestamp"].IsInt64() ||
+        !entry.HasMember("price") || !entry["price"].IsNumber())
       continue;
-    if (!entry.HasMember("time") || !entry["time"].IsNumber())
-      continue;
-    if (!entry.HasMember("close") || !entry["close"].IsNumber())
-      continue;
-
-    int64_t timestamp = entry["time"].GetInt64();
-    double price = entry["close"].GetDouble();
-    if (price > 0.0 && timestamp >= fromTimestamp)
-      prices.emplace_back(timestamp, price);
+    int64_t timestamp = entry["timestamp"].GetInt64();
+    if (timestamp >= fromTimestamp && timestamp < toTimestamp)
+      prices.emplace_back(timestamp, entry["price"].GetDouble());
   }
 
   return ERequestResult::Success;
 }
 
-// Probe CoinGecko with a 3-year-old request to detect plan limits.
-// Returns earliest available timestamp (now - 2 years for Basic plan), or 0 if no limit (Analyst+).
-static int64_t probeCoinGeckoHistoryLimit(CPriceHistoryContext *ctx)
+static ERequestResult fetchChunkWithRetries(
+  CPriceHistoryContext *ctx,
+  const std::string &coinId,
+  int64_t fromTimestamp,
+  int64_t toTimestamp,
+  EPriceSource source,
+  std::vector<std::pair<int64_t, double>> &prices)
+{
+  unsigned rateLimitCount = 0;
+  unsigned errorCount = 0;
+  for (;;) {
+    prices.clear();
+    ERequestResult result = source == EPriceSource::DefiLlamaDaily ?
+      fetchDefiLlama(ctx, coinId, fromTimestamp, toTimestamp, prices) :
+      fetchCoinGecko(ctx, coinId, fromTimestamp, toTimestamp, source == EPriceSource::CoinGeckoDaily, prices);
+    if (result == ERequestResult::RateLimited) {
+      if (++rateLimitCount > MaxRateLimits) {
+        CLOG_F(ERROR, "  {}: too many rate limits, aborting", coinId);
+        return ERequestResult::Error;
+      }
+      CLOG_F(INFO, "  {}: sleeping 65s (rate limit)", coinId);
+      ioSleep(ctx->SleepEvent, RateLimitSleepUs);
+    } else if (result == ERequestResult::Error) {
+      if (++errorCount >= MaxRetries)
+        return ERequestResult::Error;
+      CLOG_F(WARNING, "  {}: error, retrying in 30s (attempt {}/{})", coinId, errorCount, MaxRetries);
+      ioSleep(ctx->SleepEvent, ErrorRetrySleepUs);
+    } else {
+      return result;
+    }
+  }
+}
+
+// Request 3-year-old prices to check API key and detect history limit of the current plan
+static bool detectHistoryLimit(CPriceHistoryContext *ctx)
 {
   int64_t now = static_cast<int64_t>(time(nullptr));
-  int64_t probeFrom = now - 3LL * 365 * 86400;
-  int64_t probeTo = probeFrom + 86400;
+  int64_t probeFrom = now - 3 * 365 * SecondsPerDay;
 
-  std::string path = std::format(
-    "/api/v3/coins/bitcoin/market_chart/range?vs_currency=usd&from={}&to={}&x_cg_pro_api_key={}",
-    probeFrom, probeTo, ctx->ApiKey);
-
-  xmstream query;
-  buildGetQuery(CoinGeckoHost, path, query);
-
-  SSLSocket *sslSocket = sslSocketNew(ctx->Base, nullptr, nullptr);
-  HTTPClient *client = httpsClientNew(ctx->Base, sslSocket);
-  HTTPParseDefaultContext parseCtx;
-  httpParseDefaultInit(&parseCtx, client);
-
-  int connectResult = ioHttpConnect(client, &ctx->Address, CoinGeckoHost, ConnectTimeoutUs);
-  if (connectResult != 0) {
-    CLOG_F(WARNING, "CoinGecko probe: connect failed, assuming 2-year limit");
-    httpClientDelete(client);
-    return now - 2LL * 365 * 86400;
+  std::vector<std::pair<int64_t, double>> prices;
+  switch (fetchChunkWithRetries(ctx, "bitcoin", probeFrom, probeFrom + SecondsPerDay, EPriceSource::CoinGeckoDaily, prices)) {
+    case ERequestResult::Success:
+      CLOG_F(INFO, "CoinGecko: full price history available");
+      ctx->FullHistoryAvailable = true;
+      return true;
+    case ERequestResult::HistoryLimited:
+      CLOG_F(INFO, "CoinGecko: current plan is limited to 2 years, DefiLlama daily prices will be used for older data");
+      ctx->FullHistoryAvailable = false;
+      return true;
+    default:
+      CLOG_F(ERROR, "CoinGecko: history request failed, check API key");
+      return false;
   }
-
-  AsyncOpStatus requestStatus = ioHttpRequest(
-    client,
-    query.data<const char>(),
-    query.sizeOf(),
-    RequestTimeoutUs,
-    httpParseDefault,
-    &parseCtx);
-
-  unsigned httpCode = parseCtx.resultCode;
-  httpClientDelete(client);
-
-  if (requestStatus != aosSuccess) {
-    CLOG_F(WARNING, "CoinGecko probe: request failed, assuming 2-year limit");
-    return now - 2LL * 365 * 86400;
-  }
-
-  if (httpCode == 200) {
-    CLOG_F(INFO, "CoinGecko probe: full history available (Analyst+ plan)");
-    return 0;
-  }
-
-  CLOG_F(INFO, "CoinGecko probe: HTTP {}, limited plan — will use CryptoCompare for data older than 2 years", httpCode);
-  return now - 2LL * 365 * 86400;
 }
 
 static bool writePriceBatch(
@@ -501,110 +533,82 @@ static bool writePriceBatch(
   return true;
 }
 
+static ERequestResult downloadChunk(CPriceHistoryContext *ctx, const std::string &coinId, int64_t from, int64_t to, EPriceSource source)
+{
+  std::vector<std::pair<int64_t, double>> prices;
+  ERequestResult result = fetchChunkWithRetries(ctx, coinId, from, to, source, prices);
+  if (result == ERequestResult::NotFound)
+    return result;
+
+  if (result != ERequestResult::Success) {
+    CLOG_F(ERROR, "  {}: failed for chunk {}..{} ({})", coinId, formatDate(from), formatDate(to), priceSourceName(source));
+    return ERequestResult::Error;
+  }
+
+  if (!writePriceBatch(ctx->Db, coinId, prices))
+    return ERequestResult::Error;
+
+  CLOG_F(INFO, "  {}: fetched {}..{} ({} points, {})", coinId, formatDate(from), formatDate(to), prices.size(), priceSourceName(source));
+  ioSleep(ctx->SleepEvent, InterRequestSleepUs);
+  return ERequestResult::Success;
+}
+
 static bool downloadCoinHistory(CPriceHistoryContext *ctx, const std::string &coinId)
 {
+  int64_t now = static_cast<int64_t>(time(nullptr));
+  int64_t hourlyStart = now - HourlyHistoryDuration;
+  int64_t startTime = ctx->CoinStartTimestamp.at(coinId);
+
   CLOG_F(INFO, "{}: starting download", coinId);
 
-  int64_t lastStored = getLastStoredTimestamp(ctx->Db, coinId);
-  int64_t startTime;
-  if (lastStored > 0) {
-    startTime = lastStored + 1;
-    CLOG_F(INFO, "  {}: resuming from {}", coinId, formatDate(startTime));
+  struct CChunk {
+    int64_t From;
+    int64_t To;
+    EPriceSource Source;
+  };
+
+  EPriceSource dailySource = ctx->FullHistoryAvailable ? EPriceSource::CoinGeckoDaily : EPriceSource::DefiLlamaDaily;
+  auto split = [hourlyStart, dailySource](int64_t from, int64_t to) {
+    std::vector<CChunk> chunks;
+    while (from < to) {
+      bool daily = from < hourlyStart;
+      int64_t chunkEnd = daily ? std::min(from + DailyChunkDuration, hourlyStart) : from + HourlyChunkDuration;
+      chunkEnd = std::min(chunkEnd, to);
+      chunks.push_back({from, chunkEnd, daily ? dailySource : EPriceSource::CoinGeckoHourly});
+      from = chunkEnd;
+    }
+    return chunks;
+  };
+
+  std::vector<CChunk> chunks;
+  int64_t firstStored = getFirstStoredTimestamp(ctx->Db, coinId);
+  if (firstStored > 0) {
+    // Older part can be missing if database was created for another set of coins or by previous version.
+    // Go from new to old: stored range must stay continuous if download is interrupted
+    if (startTime + SecondsPerDay < firstStored) {
+      chunks = split(startTime, firstStored);
+      std::reverse(chunks.begin(), chunks.end());
+    }
+
+    int64_t resumeFrom = getLastStoredTimestamp(ctx->Db, coinId) + 1;
+    CLOG_F(INFO, "  {}: already have {}..{}", coinId, formatDate(firstStored), formatDate(resumeFrom));
+    std::vector<CChunk> newChunks = split(resumeFrom, now);
+    chunks.insert(chunks.end(), newChunks.begin(), newChunks.end());
   } else {
-    auto it = ctx->CoinStartTimestamp.find(coinId);
-    if (it == ctx->CoinStartTimestamp.end()) {
-      CLOG_F(WARNING, "  {}: no payout data found, skipping", coinId);
+    chunks = split(startTime, now);
+  }
+
+  for (const CChunk &chunk : chunks) {
+    ERequestResult result = downloadChunk(ctx, coinId, chunk.From, chunk.To, chunk.Source);
+    if (result == ERequestResult::NotFound) {
+      CLOG_F(WARNING, "  {}: coin not found ({}), skipping", coinId, priceSourceName(chunk.Source));
       return true;
     }
-    startTime = it->second;
-    CLOG_F(INFO, "  {}: starting from {} (no previous data)", coinId, formatDate(startTime));
-  }
-
-  int64_t now = static_cast<int64_t>(time(nullptr));
-  if (startTime >= now) {
-    CLOG_F(INFO, "  {}: already up to date", coinId);
-    return true;
-  }
-
-  int64_t chunkStart = startTime;
-  unsigned totalPoints = 0;
-
-  while (chunkStart < now) {
-    int64_t chunkEnd = std::min(chunkStart + ChunkDurationSeconds, now);
-
-    std::vector<std::pair<int64_t, double>> prices;
-    bool chunkDone = false;
-    unsigned rateLimitCount = 0;
-
-    bool useCryptoCompare = ctx->CoinGeckoEarliestTimestamp > 0 && chunkStart < ctx->CoinGeckoEarliestTimestamp;
-    if (useCryptoCompare) {
-      auto tickerIt = CoinGeckoToCryptoCompare.find(coinId);
-      if (tickerIt != CoinGeckoToCryptoCompare.end()) {
-        ERequestResult result = fetchChunkCryptoCompare(ctx, tickerIt->second, chunkStart, chunkEnd, prices);
-        if (result == ERequestResult::Success)
-          chunkDone = true;
-      }
-    } else {
-      for (unsigned retry = 0; retry < MaxRetries && !chunkDone; retry++) {
-        ERequestResult result = fetchChunk(ctx, coinId, chunkStart, chunkEnd, prices);
-
-        switch (result) {
-          case ERequestResult::Success:
-            chunkDone = true;
-            break;
-          case ERequestResult::RateLimited:
-            rateLimitCount++;
-            if (rateLimitCount > 10) {
-              CLOG_F(ERROR, "  {}: too many rate limits, aborting", coinId);
-              return false;
-            }
-            CLOG_F(INFO, "  {}: sleeping 65s (rate limit)", coinId);
-            ioSleep(ctx->SleepEvent, RateLimitSleepUs);
-            retry--;
-            break;
-          case ERequestResult::Error:
-            if (retry + 1 < MaxRetries) {
-              CLOG_F(WARNING,
-                "  {}: error, retrying in 30s (attempt {}/{})",
-                coinId,
-                retry + 1,
-                MaxRetries);
-              ioSleep(ctx->SleepEvent, ErrorRetrySleepUs);
-            }
-            break;
-        }
-      }
-    }
-
-    if (!chunkDone) {
-      CLOG_F(ERROR,
-        "  {}: failed for chunk {}..{} (source: {})",
-        coinId,
-        formatDate(chunkStart),
-        formatDate(chunkEnd),
-        useCryptoCompare ? "CryptoCompare" : "CoinGecko");
+    if (result != ERequestResult::Success)
       return false;
-    }
-
-    if (!writePriceBatch(ctx->Db, coinId, prices))
-      return false;
-
-    totalPoints += static_cast<unsigned>(prices.size());
-    CLOG_F(INFO,
-      "  {}: fetched {}..{} ({} points, {})",
-      coinId,
-      formatDate(chunkStart),
-      formatDate(chunkEnd),
-      prices.size(),
-      useCryptoCompare ? "CryptoCompare" : "CoinGecko");
-
-    chunkStart = chunkEnd;
-
-    if (chunkStart < now)
-      ioSleep(ctx->SleepEvent, InterRequestSleepUs);
   }
 
-  CLOG_F(INFO, "{}: completed, {} total points stored", coinId, totalPoints);
+  CLOG_F(INFO, "{}: completed", coinId);
   return true;
 }
 
@@ -612,23 +616,36 @@ static void priceHistoryCoroutine(void *arg)
 {
   CPriceHistoryContext *ctx = static_cast<CPriceHistoryContext *>(arg);
 
-  ctx->CoinGeckoEarliestTimestamp = probeCoinGeckoHistoryLimit(ctx);
-
-  bool allOk = true;
-
-  for (const auto &coinId : ctx->CoinIds) {
-    if (!downloadCoinHistory(ctx, coinId)) {
-      CLOG_F(ERROR, "{}: failed, continuing with next coin", coinId);
-      allOk = false;
+  ctx->Success = detectHistoryLimit(ctx);
+  if (ctx->Success) {
+    for (const auto &coinId : ctx->CoinIds) {
+      if (!downloadCoinHistory(ctx, coinId)) {
+        CLOG_F(ERROR, "{}: failed, continuing with next coin", coinId);
+        ctx->Success = false;
+      }
     }
+
+    if (ctx->Success)
+      CLOG_F(INFO, "All coins completed successfully");
+    else
+      CLOG_F(ERROR, "Some coins had errors, check log above");
   }
 
-  if (allOk)
-    CLOG_F(INFO, "All coins completed successfully");
-  else
-    CLOG_F(WARNING, "Some coins had errors, check log above");
-
   postQuitOperation(ctx->Base);
+}
+
+static bool resolveHost(const char *hostName, HostAddress &address)
+{
+  struct hostent *host = gethostbyname(hostName);
+  if (!host || !host->h_addr_list[0]) {
+    CLOG_F(ERROR, "Can't resolve {}", hostName);
+    return false;
+  }
+
+  address.ipv4 = reinterpret_cast<struct in_addr *>(host->h_addr_list[0])->s_addr;
+  address.port = 443;
+  address.family = AF_INET;
+  return true;
 }
 
 bool fetchPriceHistory(const char *sourceDatabase, const char *dbPath, const char *apiKey)
@@ -658,52 +675,19 @@ bool fetchPriceHistory(const char *sourceDatabase, const char *dbPath, const cha
 
   if (initializeAsyncIo(aiNone) != 0) {
     CLOG_F(ERROR, "Can't initialize asyncio library");
-    return 1;
+    return false;
   }
   asyncBase *base = createAsyncBase(amOSDefault, 1);
 
-  HostAddress address;
-  {
-    struct hostent *host = gethostbyname(CoinGeckoHost);
-    if (!host) {
-      CLOG_F(ERROR, "Can't resolve {}", CoinGeckoHost);
-      return false;
-    }
-    struct in_addr **addrList = reinterpret_cast<struct in_addr **>(host->h_addr_list);
-    if (!addrList[0]) {
-      CLOG_F(ERROR, "No addresses for {}", CoinGeckoHost);
-      return false;
-    }
-    address.ipv4 = addrList[0]->s_addr;
-    address.port = 443;
-    address.family = AF_INET;
-  }
-
-  CLOG_F(INFO, "Resolved {} successfully", CoinGeckoHost);
-
-  HostAddress cryptoCompareAddress;
-  {
-    struct hostent *host = gethostbyname(CryptoCompareHost);
-    if (!host) {
-      CLOG_F(ERROR, "Can't resolve {}", CryptoCompareHost);
-      return false;
-    }
-    struct in_addr **addrList = reinterpret_cast<struct in_addr **>(host->h_addr_list);
-    if (!addrList[0]) {
-      CLOG_F(ERROR, "No addresses for {}", CryptoCompareHost);
-      return false;
-    }
-    cryptoCompareAddress.ipv4 = addrList[0]->s_addr;
-    cryptoCompareAddress.port = 443;
-    cryptoCompareAddress.family = AF_INET;
-  }
-
-  CLOG_F(INFO, "Resolved {} successfully", CryptoCompareHost);
+  HostAddress coinGeckoAddress;
+  HostAddress defiLlamaAddress;
+  if (!resolveHost(CoinGeckoHost, coinGeckoAddress) || !resolveHost(DefiLlamaHost, defiLlamaAddress))
+    return false;
 
   CPriceHistoryContext ctx;
   ctx.Base = base;
-  ctx.Address = address;
-  ctx.CryptoCompareAddress = cryptoCompareAddress;
+  ctx.CoinGeckoAddress = coinGeckoAddress;
+  ctx.DefiLlamaAddress = defiLlamaAddress;
   ctx.Db = db.get();
   ctx.CoinIds = std::move(coinIds);
   ctx.CoinStartTimestamp = std::move(coinStartTimestamps);
@@ -717,8 +701,8 @@ bool fetchPriceHistory(const char *sourceDatabase, const char *dbPath, const cha
   asyncLoop(base);
 
   deleteUserEvent(ctx.SleepEvent);
-  CLOG_F(INFO, "Price history fetch completed");
-  return true;
+  CLOG_F(INFO, "Price history fetch {}", ctx.Success ? "completed" : "failed");
+  return ctx.Success;
 }
 
 double CPriceDatabase::lookupPrice(const std::string &coinGeckoId, int64_t timestamp) const
@@ -735,7 +719,7 @@ double CPriceDatabase::lookupPrice(const std::string &coinGeckoId, int64_t times
   if (it->first == timestamp)
     return it->second;
   if (it == m.begin())
-    return it->second;
+    return it->first - timestamp <= MaxDistanceToFirstPrice ? it->second : 0.0;
 
   auto prev = std::prev(it);
   return (timestamp - prev->first <= it->first - timestamp) ? prev->second : it->second;

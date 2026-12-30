@@ -2,8 +2,10 @@
 #include <stdlib.h>
 #include <time.h>
 #include <getopt.h>
+#include <algorithm>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "poolcore/plugin.h"
@@ -59,8 +61,39 @@ void printHelpMessage()
   printf("  --help                          Show this help message\n");
 }
 
+// loguru writes command line to every log file and any user can see it in process list,
+// so move API key out of argv before logger initialization
+static std::string extractApiKey(int argc, char **argv)
+{
+  static constexpr std::string_view optionName = "--api-key";
+
+  std::string apiKey;
+  for (int i = 1; i < argc; i++) {
+    std::string_view argument = argv[i];
+    size_t nameSize = std::min(argument.find('='), argument.size());
+    // getopt_long accepts abbreviated names
+    if (nameSize < 3 || !optionName.starts_with(argument.substr(0, nameSize)))
+      continue;
+
+    char *value = nullptr;
+    if (nameSize != argument.size())
+      value = argv[i] + nameSize + 1;
+    else if (i + 1 < argc)
+      value = argv[++i];
+
+    if (value) {
+      apiKey = value;
+      std::fill(value, value + apiKey.size(), '*');
+    }
+  }
+
+  return apiKey;
+}
+
 int main(int argc, char **argv)
 {
+  std::string apiKeyValue = extractApiKey(argc, argv);
+
   loguru::g_stderr_verbosity = loguru::Verbosity_OFF;
   loguru::g_preamble_thread = false;
   loguru::g_preamble_file = true;
@@ -103,7 +136,7 @@ int main(int argc, char **argv)
         priceDbPath = optarg;
         break;
       case clOptApiKey:
-        apiKey = optarg;
+        apiKey = apiKeyValue.c_str();
         break;
       case ':':
         fprintf(stderr, "Error: option %s missing argument\n", cmdLineOpts[index].name);
