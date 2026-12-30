@@ -1,10 +1,12 @@
+# 3.16 is required by gtest 1.17.0, which cxx-pm builds with the same cmake
+cmake_minimum_required(VERSION 3.16)
+
 include("cmake/cxx-pm.cmake")
 cxxpm_initialize(
-  https://github.com/eXtremal-ik7/cxx-pm/archive/refs/tags/0.0.5.tar.gz
-  d520a56610477f1911d1a390775e2ce19c47dfaa098d9692de5340cb174e3c43
+  https://github.com/eXtremal-ik7/cxx-pm/archive/refs/tags/0.0.6.tar.gz
+  1a4b8185c3b220434c4c92d0e846cfafb179561e1e77c17ae65c9f7e04ecb9f6
 )
 
-cmake_minimum_required(VERSION 3.11)
 project(poolcore)
 set (CMAKE_CXX_STANDARD 20)
 
@@ -47,7 +49,10 @@ set(protobuf_MODULE_COMPATIBLE TRUE)
 cxxpm_add_package(one-tbb default)
 cxxpm_add_package(rocksdb default)
 cxxpm_add_package(rapidjson default)
+# protobuf 3.19.1 requests compatibility with cmake 3.1, which cmake 4 rejects
+set(ENV{CMAKE_POLICY_VERSION_MINIMUM} 3.5)
 cxxpm_add_package(protobuf default)
+unset(ENV{CMAKE_POLICY_VERSION_MINIMUM})
 cxxpm_add_package(libsodium default)
 cxxpm_add_package(gtest default)
 if (NOT MSVC)
