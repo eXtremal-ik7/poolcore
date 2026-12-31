@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <regex>
 #include <string>
@@ -1013,9 +1014,15 @@ namespace loguru
 	// Returns the maximum of g_stderr_verbosity and all file/custom outputs.
 	Verbosity current_verbosity_cutoff()
 	{
-		return g_stderr_verbosity > s_max_out_verbosity ?
-			   g_stderr_verbosity : s_max_out_verbosity;
+		Verbosity cutoff = std::max(g_stderr_verbosity, s_max_out_verbosity);
+#if LOGURU_CHANNELS
+		if (g_channelLog) {
+			cutoff = std::max(cutoff, g_channelLog->verbosity());
+		}
+#endif
+		return cutoff;
 	}
+
 
 	// ------------------------------------------------------------------------
 	// Threads names
@@ -1383,6 +1390,10 @@ namespace loguru
 	}
 
 	// stack_trace_skip is just if verbosity == FATAL.
+#if LOGURU_CHANNELS
+	void log_to_global_channel(const Message& message);
+#endif
+
 	static void log_message(int stack_trace_skip, Message& message, bool with_indentation, bool abort_if_fatal)
 	{
 		const auto verbosity = message.verbosity;
@@ -1452,6 +1463,10 @@ namespace loguru
 			}
 		}
 
+#if LOGURU_CHANNELS
+		log_to_global_channel(message);
+#endif
+
 		if (g_flush_interval_ms > 0 && !s_flush_thread) {
 			s_flush_thread = new std::thread([](){
 				for (;;) {
@@ -1497,7 +1512,7 @@ namespace loguru
 	// -----------------------------------------------------------------------
 	// LogChannel
 
-#if __cplusplus >= 202002L
+#if LOGURU_CHANNELS
 	LogChannel* g_channelLog = nullptr;
 	static std::vector<LogChannel*> s_channels;
 	static std::mutex               s_channels_mutex;
@@ -1594,6 +1609,9 @@ namespace loguru
 
 	LogChannel::~LogChannel()
 	{
+		if (g_channelLog == this) {
+			g_channelLog = nullptr;
+		}
 		close();
 	}
 
@@ -1615,9 +1633,9 @@ namespace loguru
 
 		snprintf(currentPath_, sizeof(currentPath_), "%s", newPath);
 
-		if (!create_directories(currentPath_)) {
-			LOG_F(ERROR, "LogChannel: failed to create directories for '" LOGURU_FMT(s) "'", currentPath_);
-		}
+		// Nothing here may log: that takes the lock of the sinks, and flush() takes the two in the other order
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(currentPath_).parent_path(), ec);
 
 		const char* mode_str = (mode_ == FileMode::Truncate ? "w" : "a");
 #ifdef _WIN32
@@ -1626,7 +1644,7 @@ namespace loguru
 		file_ = fopen(currentPath_, mode_str);
 #endif
 		if (!file_) {
-			LOG_F(ERROR, "LogChannel: failed to open '" LOGURU_FMT(s) "' after rotation", currentPath_);
+			fprintf(stderr, "LogChannel: failed to open '%s' after rotation\n", currentPath_);
 			return false;
 		}
 
@@ -1635,8 +1653,32 @@ namespace loguru
 		}
 		write_channel_header(file_, verbosity_);
 
-		VLOG_F(g_internal_verbosity, "LogChannel: rotated to '" LOGURU_FMT(s) "'", currentPath_);
 		return true;
+	}
+
+	void LogChannel::write(const char* preamble, const char* prefix, const char* message)
+	{
+		std::lock_guard<std::recursive_mutex> lock(mutex_);
+		rotateIfNeeded();
+		if (file_) {
+			fprintf(file_, "%s%s%s\n", preamble, prefix, message);
+			if (g_flush_interval_ms == 0) {
+				fflush(file_);
+			}
+		}
+	}
+
+	// What does not come through CLOG_F: LOG_F, failed checks, stack traces of a crash
+	void log_to_global_channel(const Message& message)
+	{
+		if (g_channelLog && message.verbosity <= g_channelLog->verbosity_) {
+			g_channelLog->write(message.preamble, message.prefix, message.message);
+		}
+	}
+
+	void log_formatted(Verbosity verbosity, const char* file, unsigned line, const char* message)
+	{
+		log_to_everywhere(1, verbosity, file, line, "", message);
 	}
 
 	void log_to_channel(LogChannel* channel, Verbosity verbosity,
@@ -1645,17 +1687,17 @@ namespace loguru
 		char preamble_buff[LOGURU_PREAMBLE_WIDTH];
 		print_preamble(preamble_buff, sizeof(preamble_buff), verbosity, file, line);
 
-		// Write to channel file
-		{
-			std::lock_guard<std::mutex> lock(channel->mutex_);
-			channel->rotateIfNeeded();
-
-			if (channel->file_) {
-				fprintf(channel->file_, "%s%s\n", preamble_buff, formatted_message);
-				if (g_flush_interval_ms == 0) {
-					fflush(channel->file_);
-				}
+		if (verbosity == Verbosity_FATAL) {
+			// The ordinary way prints the stack trace and aborts; it reaches the global channel itself
+			if (channel != g_channelLog) {
+				channel->write(preamble_buff, "", formatted_message);
 			}
+			log_to_everywhere(1, verbosity, file, line, "", formatted_message);
+		}
+
+		channel->write(preamble_buff, "", formatted_message);
+		if (g_flush_interval_ms > 0) {
+			s_needs_flushing = true;
 		}
 
 		// Duplicate to stderr (with colors, same as log_message)
@@ -1689,7 +1731,7 @@ namespace loguru
 			}
 		}
 	}
-#endif // __cplusplus >= 202002L
+#endif // LOGURU_CHANNELS
 
 #if LOGURU_USE_FMTLIB
 	void vlog(Verbosity verbosity, const char* file, unsigned line, const char* format, fmt::format_args args)
@@ -1740,11 +1782,11 @@ namespace loguru
 				callback.flush(callback.user_data);
 			}
 		}
-#if __cplusplus >= 202002L
+#if LOGURU_CHANNELS
 		{
 			std::lock_guard<std::mutex> lock(s_channels_mutex);
 			for (auto* channel : s_channels) {
-				std::lock_guard<std::mutex> ch_lock(channel->mutex_);
+				std::lock_guard<std::recursive_mutex> ch_lock(channel->mutex_);
 				if (channel->file_) {
 					fflush(channel->file_);
 				}

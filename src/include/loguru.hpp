@@ -262,7 +262,14 @@ Website: www.ilikebigbits.com
 
 #include <stdarg.h>
 
-#if __cplusplus >= 202002L
+// MSVC keeps __cplusplus at 199711 unless told otherwise
+#if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
+	#define LOGURU_CHANNELS 1
+#else
+	#define LOGURU_CHANNELS 0
+#endif
+
+#if LOGURU_CHANNELS
 #include <format>
 #include <mutex>
 #include <string>
@@ -274,7 +281,7 @@ Website: www.ilikebigbits.com
 #ifndef PATH_MAX
 	#define PATH_MAX 1024
 #endif
-#endif // __cplusplus >= 202002L
+#endif // LOGURU_CHANNELS
 
 // --------------------------------------------------------------------
 LOGURU_ANONYMOUS_NAMESPACE_BEGIN
@@ -573,7 +580,7 @@ namespace loguru
 	LOGURU_EXPORT
 	bool add_file(const char* path, FileMode mode, Verbosity verbosity);
 
-#if __cplusplus >= 202002L
+#if LOGURU_CHANNELS
 	// Log channel — writes to a separate file, independent of global loguru output.
 	// path can be a strftime pattern (e.g. "logs/backend-%Y-%m-%d.log") for automatic rotation.
 	// If path contains no % specifiers, no rotation is performed.
@@ -588,6 +595,7 @@ namespace loguru
 		bool open(const char* path, FileMode mode, Verbosity verbosity);
 		void close();
 		bool isOpen() const { return file_ != nullptr; }
+		Verbosity verbosity() const { return verbosity_; }
 
 		template <typename... Args>
 		void log(Verbosity verbosity, const char* file, unsigned line,
@@ -603,14 +611,16 @@ namespace loguru
 		FileMode mode_ = Append;
 		char pathPattern_[PATH_MAX] = {};
 		char currentPath_[PATH_MAX] = {};
-		std::mutex mutex_;
+		std::recursive_mutex mutex_; // recursive: a crash inside a write logs its stack trace here
 
 		bool rotateIfNeeded();
+		void write(const char* preamble, const char* prefix, const char* message);
 
 		friend LOGURU_EXPORT
 		void log_to_channel(LogChannel* channel, Verbosity verbosity,
 		                     const char* file, unsigned line, const char* message);
 		friend LOGURU_EXPORT void flush();
+		friend void log_to_global_channel(const Message& message);
 	};
 
 	LOGURU_EXPORT
@@ -624,6 +634,19 @@ namespace loguru
 	// Thread-local log channel: set once per thread, used by CLOG_F macro.
 	inline thread_local LogChannel* t_channelLog = nullptr;
 	inline void set_channel_log(LogChannel* ch) { t_channelLog = ch; }
+
+	// Used by CLOG_F when there is no channel: the message goes to stderr and the callbacks.
+	LOGURU_EXPORT
+	void log_formatted(Verbosity verbosity, const char* file, unsigned line, const char* message);
+	LOGURU_EXPORT
+	Verbosity current_verbosity_cutoff();
+
+	template <typename... Args>
+	void log_without_channel(Verbosity verbosity, const char* file, unsigned line,
+	                         std::format_string<Args...> fmt, Args&&... args) {
+		if (verbosity > current_verbosity_cutoff()) return;
+		log_formatted(verbosity, file, line, std::format(fmt, std::forward<Args>(args)...).c_str());
+	}
 #endif
 
 	LOGURU_EXPORT
@@ -1133,16 +1156,19 @@ LOGURU_ANONYMOUS_NAMESPACE_END
 
 // CLOG_FC(channel, INFO, "Block found: height={}", height);
 // Logs to a specific LogChannel using std::format syntax.
-#if __cplusplus >= 202002L
+#if LOGURU_CHANNELS
 #define CLOG_FC(channel, verbosity_name, ...)                                                      \
 	(channel).log(loguru::Verbosity_ ## verbosity_name, __FILE__, __LINE__, __VA_ARGS__)
 
 // CLOG_F(INFO, "Block found: height={}", height);
-// Uses thread-local LogChannel set via loguru::set_channel_log().
+// Uses the LogChannel of the thread (loguru::set_channel_log), then the global one; with neither
+// the message goes where LOG_F sends it. CLOG_F(FATAL, ...) aborts, as LOG_F(FATAL, ...) does.
 #define CLOG_F(verbosity_name, ...)                                                                \
 	do {                                                                                           \
 		if (auto *_ch_ = loguru::t_channelLog ? loguru::t_channelLog : loguru::g_channelLog)       \
 			_ch_->log(loguru::Verbosity_ ## verbosity_name, __FILE__, __LINE__, __VA_ARGS__);      \
+		else                                                                                           \
+			loguru::log_without_channel(loguru::Verbosity_ ## verbosity_name, __FILE__, __LINE__, __VA_ARGS__); \
 	} while(0)
 #endif
 
