@@ -18,6 +18,7 @@ enum HttpFunction : string {
   backendQueryPPSHistory,
   backendQueryPPSPayouts,
   backendQueryPPSPayoutsAcc,
+  backendQueryPrimePOWStats,
   backendQueryProfitSwitchCoeff,
   backendQueryUserBalance,
   backendQueryUserStats,

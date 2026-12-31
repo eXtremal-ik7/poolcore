@@ -327,6 +327,45 @@ void StatisticDb::getHistory(const std::string &login, const std::string &worker
   }
 }
 
+void StatisticDb::getSummary(const std::string &login, const std::string &workerId, int64_t timeFrom, int64_t timeTo, CWorkSummary &summary)
+{
+  summary.reset();
+  if (timeTo <= timeFrom)
+    return;
+
+  Timestamp intervalBegin = Timestamp::fromUnixTime(timeFrom);
+  Timestamp intervalEnd = Timestamp::fromUnixTime(timeTo);
+
+  std::unique_ptr<rocksdbBase::IteratorType> It(StatsDb_.iterator());
+  CWorkSummaryEntryWithTime valueRecord;
+  xmstream resumeKey;
+  auto validPredicate = [&login, &workerId](const CWorkSummaryEntryWithTime &record) -> bool {
+    return record.UserId == login && record.WorkerId == workerId;
+  };
+
+  CWorkSummaryEntryWithTime keyRecord;
+  keyRecord.UserId = login;
+  keyRecord.WorkerId = workerId;
+  keyRecord.Time.TimeEnd = Timestamp(0);
+  keyRecord.serializeKey(resumeKey);
+
+  keyRecord.Time.TimeEnd = intervalBegin;
+  It->seek<CWorkSummaryEntryWithTime>(keyRecord, resumeKey.data<const char>(), resumeKey.sizeOf(), valueRecord, validPredicate);
+
+  while (It->valid()) {
+    if (valueRecord.Time.TimeBegin >= intervalEnd)
+      break;
+
+    double fraction = overlapFraction(valueRecord.Time.TimeBegin, valueRecord.Time.TimeEnd, intervalBegin, intervalEnd);
+    if (fraction >= 1.0)
+      summary.merge(valueRecord.Data);
+    else if (fraction > 0.0)
+      summary.mergeScaled(valueRecord.Data, fraction);
+
+    It->next<CWorkSummaryEntryWithTime>(resumeKey.data<const char>(), resumeKey.sizeOf(), valueRecord, validPredicate);
+  }
+}
+
 void StatisticDb::queryPoolStatsImpl(QueryPoolStatsCallback callback)
 {
   callback(getPoolStats());

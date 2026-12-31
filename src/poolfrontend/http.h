@@ -56,6 +56,7 @@ private:
   void onBackendQueryCoins(const CBackendQueryCoinsRequest&);
   void onBackendQueryPoolStats(const CBackendQueryPoolStatsRequest &request);
   void onBackendQueryPoolStatsHistory(const CBackendQueryPoolStatsHistoryRequest &request, StatisticDb &statistic);
+  void onBackendQueryPrimePOWStats(const CBackendQueryPrimePOWStatsRequest &request, StatisticDb &statistic);
   void onBackendQueryPoolBalance();
   void onInstanceEnumerateAll();
 

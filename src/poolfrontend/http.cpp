@@ -20,6 +20,7 @@ static consteval PoolHttpConnection::FunctionMeta getFunctionMeta(EHttpFunction 
     case F::BackendQueryPoolBalance:
     case F::BackendQueryPoolStats:
     case F::BackendQueryPoolStatsHistory:
+    case F::BackendQueryPrimePOWStats:
     case F::InstanceEnumerateAll:
     case F::UserAction:
     case F::UserChangeEmail:
@@ -157,6 +158,7 @@ int PoolHttpConnection::onParse(HttpRequestComponent *component)
       case F::BackendQueryRoundInfo: dispatch<getFunctionMeta(F::BackendQueryRoundInfo), &PoolHttpConnection::onBackendQueryRoundInfo>(); break;
       // Statistic
       case F::BackendQueryPoolStatsHistory: dispatch<getFunctionMeta(F::BackendQueryPoolStatsHistory), &PoolHttpConnection::onBackendQueryPoolStatsHistory>(); break;
+      case F::BackendQueryPrimePOWStats: dispatch<getFunctionMeta(F::BackendQueryPrimePOWStats), &PoolHttpConnection::onBackendQueryPrimePOWStats>(); break;
       // Session
       case F::BackendQueryProfitSwitchCoeff: dispatch<getFunctionMeta(F::BackendQueryProfitSwitchCoeff), &PoolHttpConnection::onBackendQueryProfitSwitchCoeff>(); break;
       case F::BackendQueryUserBalance: dispatch<getFunctionMeta(F::BackendQueryUserBalance), &PoolHttpConnection::onBackendQueryUserBalance>(); break;
@@ -899,6 +901,23 @@ void PoolHttpConnection::onBackendQueryPoolStats(const CBackendQueryPoolStatsReq
 void PoolHttpConnection::onBackendQueryPoolStatsHistory(const CBackendQueryPoolStatsHistoryRequest &request, StatisticDb &statistic)
 {
   queryStatsHistory(&statistic, "", "", request.TimeFrom, request.TimeTo, request.GroupByInterval, time(nullptr));
+}
+
+void PoolHttpConnection::onBackendQueryPrimePOWStats(const CBackendQueryPrimePOWStatsRequest &request, StatisticDb &statistic)
+{
+  CWorkSummary summary;
+  statistic.getSummary("", "", request.TimeFrom, request.TimeTo, summary);
+
+  std::vector<CChainLengthEntry> lengths;
+  for (size_t i = 0; i < summary.PrimePOWSharesNum.size(); i++) {
+    if (summary.PrimePOWSharesNum[i] == 0)
+      continue;
+    CChainLengthEntry entry;
+    entry.Length = static_cast<uint32_t>(i);
+    entry.Shares = summary.PrimePOWSharesNum[i];
+    lengths.push_back(std::move(entry));
+  }
+  sendReply<CBackendQueryPrimePOWStatsResponse>("ok", lengths);
 }
 
 void PoolHttpConnection::onBackendQueryProfitSwitchCoeff(const CSessionRequest&, const CToken&)

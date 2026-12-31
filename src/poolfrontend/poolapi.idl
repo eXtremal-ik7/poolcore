@@ -556,6 +556,24 @@ struct BackendQueryPoolStatsHistoryRequest {
   mixin TimeRangeDefault;
 }
 
+// --- backendQueryPrimePOWStats ---
+struct BackendQueryPrimePOWStatsRequest {
+  .generate(parse);
+  coin: string;
+  timeFrom: int64 = @(now - 86400);
+  timeTo: int64 = @now;
+}
+struct ChainLengthEntry {
+  .generate(serialize);
+  length: uint32;
+  shares: uint64;
+}
+struct BackendQueryPrimePOWStatsResponse {
+  .generate(serialize.flat);
+  status: string;
+  lengths: [ChainLengthEntry];
+}
+
 // --- backendQueryProfitSwitchCoeff ---
 // → SessionRequest
 

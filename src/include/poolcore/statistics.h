@@ -103,6 +103,8 @@ public:
 
   // Synchronous api
   void getHistory(const std::string &login, const std::string &workerId, int64_t timeFrom, int64_t timeTo, int64_t groupByInterval, std::vector<CStats> &history);
+  // Sum of all records within [timeFrom, timeTo); empty login and worker mean the whole pool
+  void getSummary(const std::string &login, const std::string &workerId, int64_t timeFrom, int64_t timeTo, CWorkSummary &summary);
 
   // Asynchronous api
   void queryPoolStats(QueryPoolStatsCallback callback) {
